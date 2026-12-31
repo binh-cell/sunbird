@@ -9,8 +9,9 @@
 //! back into `Rail`, whose render then draws them. A press on Home waits for
 //! the next render in [`HOME`].
 //!
-//! The first render after a switch comes on only notes what it sees, so the
-//! selection that was already there moves no folder.
+//! The first render after a switch comes on, or after another account's list
+//! took the last one's place, only notes what it sees, so the selection and
+//! the open folders that were already there move no folder.
 
 use std::{
    cell::RefCell,
@@ -75,7 +76,23 @@ struct Toggle {
 /// What a render saw.
 struct Seen {
    selected: Option<u64>,
-   open:     Vec<u64>,
+   /// Every folder, and whether it was left open.
+   folders:  BTreeMap<u64, bool>,
+}
+
+impl Seen {
+   /// Whether a list of `folders` is the one this saw, later on. Another
+   /// account's shares no folder with it, nor does one that loads after an
+   /// empty first render.
+   fn continues(&self, mut folders: impl Iterator<Item = u64>) -> bool {
+      folders.any(|id| self.folders.contains_key(&id))
+   }
+
+   /// Whether folder `id` was there closed, so it being open now means the user
+   /// opened it. One this did not see at all was loaded, not opened.
+   fn was_closed(&self, id: u64) -> bool {
+      self.folders.get(&id) == Some(&false)
+   }
 }
 
 static TOGGLE: OnceLock<Toggle> = OnceLock::new();
@@ -83,6 +100,12 @@ static TOGGLE: OnceLock<Toggle> = OnceLock::new();
 static ACTS: AtomicU8 = AtomicU8::new(0);
 /// Set by a press on Home until the next render.
 static HOME: AtomicBool = AtomicBool::new(false);
+/// A page without a composer can leave the previous server channel in memory.
+static NO_SERVER: AtomicBool = AtomicBool::new(false);
+
+pub fn no_server_selected() -> bool {
+   NO_SERVER.load(Ordering::Acquire)
+}
 
 thread_local! {
    static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
@@ -203,24 +226,29 @@ unsafe fn home_press(
 /// its live `Rail` and `Context<Rail>`, before Discord's render reads them.
 pub fn apply(rail: *mut u8, cx: *mut c_void) {
    let home = HOME.swap(false, Ordering::AcqRel);
-   if ACTS.load(Ordering::Acquire) == 0 || rail.is_null() || cx.is_null() {
+   if rail.is_null() || cx.is_null() {
       SEEN.set(None);
       return;
    }
    let Some(toggle) = TOGGLE.get() else {
       return;
    };
-   // SAFETY: the render hands its live `Rail` on the UI thread, which the
-   // reads below bound by the counts they check.
-   let (tiles, selected, open) = unsafe {
+   // SAFETY: the render hands its live Rail on the UI thread.
+   let selected = unsafe { selected(rail, toggle.selected) };
+   NO_SERVER.store(selected.is_none(), Ordering::Release);
+   if ACTS.load(Ordering::Acquire) == 0 {
+      SEEN.set(None);
+      return;
+   }
+   // SAFETY: the folder reads on the same Rail check their counts.
+   let (tiles, open) = unsafe {
       let tiles = folder_tiles(rail, toggle);
-      let selected = selected(rail, toggle.selected);
       let open = tiles
          .iter()
          .filter(|tile| is_open(rail, toggle, tile.id))
          .map(|tile| tile.id)
          .collect::<Vec<_>>();
-      (tiles, selected, open)
+      (tiles, open)
    };
    let mut wanted = open
       .iter()
@@ -234,12 +262,13 @@ pub fn apply(rail: *mut u8, cx: *mut c_void) {
    if home && held(FolderAct::CloseOnHome) {
       close_all(&mut wanted);
    }
-   let last = SEEN.take().unwrap_or_else(|| {
-      Seen {
+   let last = SEEN
+      .take()
+      .filter(|last| last.continues(tiles.iter().map(|tile| tile.id)))
+      .unwrap_or(Seen {
          selected,
-         open: open.clone(),
-      }
-   });
+         folders: BTreeMap::new(),
+      });
    if selected != last.selected {
       let folder = selected.and_then(|guild| {
          tiles
@@ -264,7 +293,7 @@ pub fn apply(rail: *mut u8, cx: *mut c_void) {
    if held(FolderAct::CloseOthers) {
       let opened = wanted
          .iter()
-         .filter(|&(id, &open)| open && !last.open.contains(id))
+         .filter(|&(id, &open)| open && last.was_closed(*id))
          .map(|(&id, _)| id)
          .collect::<Vec<_>>();
       // Of several opened at once, the last in the list stays.
@@ -289,11 +318,11 @@ pub fn apply(rail: *mut u8, cx: *mut c_void) {
       // folder click hands the same calls, and `rail` is the render's own.
       unsafe { flip(toggle, rail, cx, &flips) };
    }
-   let open = wanted
-      .into_iter()
-      .filter_map(|(id, open)| open.then_some(id))
+   let folders = tiles
+      .iter()
+      .map(|tile| (tile.id, wanted.get(&tile.id) == Some(&true)))
       .collect();
-   SEEN.set(Some(Seen { selected, open }));
+   SEEN.set(Some(Seen { selected, folders }));
 }
 
 /// A folder's tile.
@@ -393,4 +422,18 @@ unsafe fn flip(toggle: &Toggle, rail: *mut u8, cx: *mut c_void, flips: &[(u64, b
       (toggle.reload)(rail, cx);
    }
    log::debug!("folder toggle: {flips:?}");
+}
+
+#[test]
+fn another_accounts_folders_were_not_just_opened() {
+   let seen = Seen {
+      selected: None,
+      folders:  BTreeMap::from([(1, true), (2, false)]),
+   };
+   assert!(seen.continues([2, 3].into_iter()));
+   assert!(!seen.continues([3, 4].into_iter()));
+   assert!(!seen.continues(std::iter::empty()));
+   assert!(seen.was_closed(2));
+   assert!(!seen.was_closed(1));
+   assert!(!seen.was_closed(3));
 }

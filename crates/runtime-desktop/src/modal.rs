@@ -470,6 +470,8 @@ pub struct SettingField {
 #[derive(Clone)]
 pub struct Prompt {
    pub title:     String,
+   /// The label of the button that submits it.
+   pub submit:    &'static str,
    pub on_submit: Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -572,6 +574,8 @@ type ModalChildDivFn =
    unsafe extern "C" fn(*mut RawModal, *mut RawModal, *mut RawDiv) -> *mut RawModal;
 type ModalFooterBtnFn =
    unsafe extern "C" fn(*mut RawModal, *mut RawModal, *mut RawButton) -> *mut RawModal;
+type DeferredIntoAnyFn =
+   unsafe extern "C" fn(*mut RawAnyElement, *mut RawDeferred) -> *mut RawAnyElement;
 type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
 
 type CxNewFieldFn =
@@ -646,6 +650,17 @@ type ScaleFadeIntoAnyFn = unsafe extern "C" fn(
    *const c_void,
 ) -> *mut RawAnyElement;
 
+/// GPUI's `Deferred`, drawn after everything that isn't, lowest priority first.
+#[repr(C)]
+struct RawDeferred {
+   child:    RawAnyElement,
+   priority: usize,
+}
+
+/// Over what Discord defers within a page, such as the unread messages bar at
+/// 2, and under its menus, tooltips and dialogs, which start at 0x400.
+const OVERLAY_PRIORITY: usize = 0x3FF;
+
 struct ScaleFadeSymbols {
    into_any:   ScaleFadeIntoAnyFn,
    caller_loc: *const c_void,
@@ -659,6 +674,7 @@ struct ModalSymbols {
    modal_child_div:     ModalChildDivFn,
    modal_footer_button: ModalFooterBtnFn,
    div_id:              DivIdFn,
+   deferred_into_any:   Option<DeferredIntoAnyFn>,
    layout:              ModalLayout,
 }
 
@@ -1168,6 +1184,7 @@ fn wrap_scale_fade(
 /// render when `window` and `app` are live.
 struct FieldEntities {
    url:    Option<RawEntity>,
+   prompt: Option<RawEntity>,
    secret: Option<RawEntity>,
    code:   Option<RawEntity>,
    search: Option<RawEntity>,
@@ -1178,6 +1195,7 @@ impl FieldEntities {
       match which {
          FieldSlot::Secret => &mut self.secret,
          FieldSlot::Url => &mut self.url,
+         FieldSlot::Prompt => &mut self.prompt,
          FieldSlot::Code => &mut self.code,
          FieldSlot::Search => &mut self.search,
       }
@@ -1187,6 +1205,7 @@ impl FieldEntities {
 static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
    Mutex::new(FieldEntities {
       url:    None,
+      prompt: None,
       secret: None,
       code:   None,
       search: None,
@@ -1342,6 +1361,13 @@ fn forget_field_lives(owner: u64, kept: &HashSet<usize>) -> Vec<String> {
    forgotten
 }
 
+/// The page a [`ModalSection::Tree`] among the sections of JS page `owner` is
+/// drawn as, apart from wasm pages and [`page_outside_modal`], whose numbers
+/// overlap.
+pub const fn section_tree(owner: u64) -> u64 {
+   (1 << 60) | owner
+}
+
 /// Hands a closed page's or panel's text box entities to the boxes drawn
 /// next. `sections` names the owner of a JS page's section boxes and `nodes`
 /// every tree that drew some. Only the spaces it drew in are named, since
@@ -1357,6 +1383,7 @@ pub fn recycle_fields(sections: Option<u64>, nodes: &[u64]) {
    }
    if let Some(page) = sections {
       forget_field_lives(page, &HashSet::new());
+      crate::scrolling::recycle(&format!("sunbird-tree-{}-", section_tree(page)));
    }
    let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
    let mut free = FREE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1797,6 +1824,7 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
 enum FieldSlot {
    Secret,
    Url,
+   Prompt,
    Code,
    Search,
 }
@@ -2631,7 +2659,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
          match target {
             FieldTarget::Install => {},
             FieldTarget::Prompt(prompt) => {
-               let Some(raw) = read_field(app, FieldSlot::Url) else {
+               let Some(raw) = read_field(app, FieldSlot::Prompt) else {
                   set_install_status(FieldStatus::Failed(
                      "Could not read the text field".to_owned(),
                   ));
@@ -2903,7 +2931,10 @@ fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
    }
 }
 
-/// Swaps the sections of page `id`, on screen or under a choose dialog.
+/// GPUI reports the body's new scroll range one frame after its content changes.
+static BODY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Swaps the sections of page `id`, on screen or under a dialog.
 /// False when that page is gone.
 pub fn replace_page(id: u64, mut spec: PageModalSpec) -> bool {
    let mut guard = active_modal();
@@ -2913,7 +2944,15 @@ pub fn replace_page(id: u64, mut spec: PageModalSpec) -> bool {
          | ActiveModal::Choice {
             under: Some((cur, spec)),
             ..
-         },
+         }
+         | ActiveModal::InstallUrl(InstallUrlModal {
+            under: Some((cur, spec)),
+            ..
+         })
+         | ActiveModal::CodeEditor(CodeEditorModal {
+            under: Some((cur, spec)),
+            ..
+         }),
       ) if *cur == id => spec,
       _ => return false,
    };
@@ -2929,6 +2968,7 @@ pub fn replace_page(id: u64, mut spec: PageModalSpec) -> bool {
       }
    }
    *slot = spec;
+   BODY_CHANGED.store(true, Ordering::Release);
    drop(guard);
    refresh_overlays();
    true
@@ -3081,6 +3121,7 @@ fn edit_secret(page: u64, key: &str, action: SecretAction, app: *mut c_void) {
          }
       }
    }
+   BODY_CHANGED.store(true, Ordering::Release);
    drop(guard);
    if let Some(value) = value {
       page_work(move || {
@@ -3297,6 +3338,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       let modal_footer_button = sret_wrap(found.modal_footer_button)?;
       DIV_ID.store(found.div_id, Ordering::Release);
       let div_id = sret_wrap(found.div_id)?;
+      let deferred_into_any = found.deferred_into_any.map(sret_wrap).transpose()?;
       // SAFETY: resolved and layout-verified against Discord.
       Ok(unsafe {
          ModalSymbols {
@@ -3308,6 +3350,8 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
                modal_footer_button,
             ),
             div_id:              std::mem::transmute::<usize, DivIdFn>(div_id),
+            deferred_into_any:   deferred_into_any
+               .map(|func| std::mem::transmute::<usize, DeferredIntoAnyFn>(func)),
             layout:              found.layout,
          }
       })
@@ -3784,6 +3828,35 @@ pub unsafe fn editor_text(app: *mut c_void, entity: *const u8) -> Option<String>
    Some(unsafe { field_text(tf, field.as_ptr().cast(), app) })
 }
 
+/// Whether the one-line dialog's field still has to get the focus. Where no
+/// caret observer is located, on arm64 Linux and Windows, it waits for a click.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+static FOCUS_FIELD: AtomicBool = AtomicBool::new(false);
+
+/// Focuses the editor of the field `entity`, so typing goes to it at once.
+/// False until GPUI has laid that editor out.
+///
+/// # Safety
+///
+/// As [`read_field_text`], with the live `window` being drawn.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+unsafe fn focus_field(app: *mut c_void, window: *mut c_void, entity: &RawEntity) -> bool {
+   let Some(at) = FIELD_SYM.get().and_then(|tf| tf.layout.editor_id) else {
+      return false;
+   };
+   // SAFETY: the caller's.
+   let field = unsafe { field_ptr(app, entity) };
+   if field.is_null() || field as usize == 1 {
+      return false;
+   }
+   // SAFETY: a live `FieldState`, whose editor's id the locator found at `at`,
+   // and the caller's window.
+   unsafe {
+      let editor = field.cast::<u8>().add(at).cast::<u64>().read_unaligned();
+      crate::ctrl_enter::focus(window.cast(), editor)
+   }
+}
+
 unsafe fn read_field_text(app: *mut c_void, entity: &RawEntity) -> Option<String> {
    let tf = FIELD_SYM.get()?;
    // SAFETY: called on the GPUI main thread with a live `app`, and `entity`
@@ -3988,10 +4061,20 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
    };
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    gpui::write_any(div, any.as_mut_ptr());
-   // SAFETY: `any` was initialized by `div_into_any` and `vec_push_any`
-   // appends to Discord's `Vec<AnyElement>` the way its own builders do.
+   // SAFETY: `any` was initialized by `div_into_any`, `deferred_into_any` moves
+   // it into the element it initializes, and `vec_push_any` appends to
+   // Discord's `Vec<AnyElement>` the way its own builders do.
    unsafe {
       let mut any = any.assume_init();
+      if let Some(deferred_into_any) = msym.deferred_into_any {
+         let mut deferred = RawDeferred {
+            child:    any,
+            priority: OVERLAY_PRIORITY,
+         };
+         let mut out = MaybeUninit::<RawAnyElement>::uninit();
+         deferred_into_any(out.as_mut_ptr(), &raw mut deferred);
+         any = out.assume_init();
+      }
       msym
          .vec_push_any
          .push(sret.cast(), (&raw mut any).cast());
@@ -6765,7 +6848,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             window,
             app,
             interactive,
-         );
+         )
+         .and_then(|body| panes::fit_short_window(msym, body, page, window, app));
          let buttons = spec.sections.iter().filter_map(|section| {
             match section {
                ModalSection::Footer(buttons) => Some(buttons),
@@ -6975,18 +7059,27 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
-            let placeholder = match &inst.target {
-               FieldTarget::Install => "https://example.com/plugin.js",
-               FieldTarget::Prompt(_) => "",
+            let (slot, placeholder) = match &inst.target {
+               FieldTarget::Install => (FieldSlot::Url, "https://example.com/plugin.js"),
+               FieldTarget::Prompt(_) => (FieldSlot::Prompt, ""),
             };
             if let Some(tf) = FIELD_SYM.get()
-               && let Some(ent) =
-                  unsafe { ensure_field_entity(app, window, FieldSlot::Url, placeholder) }
+               && let Some(ent) = unsafe { ensure_field_entity(app, window, slot, placeholder) }
             {
                if let Some(init) = &inst.pending_init {
                   // SAFETY: the render's live `app` and `window`, and `ent` is
                   // the one-line field, which nothing leases here.
                   unsafe { set_field_text(app, window, &ent, init) };
+                  #[cfg(any(x86_desktop, target_os = "macos"))]
+                  FOCUS_FIELD.store(true, Ordering::Release);
+               }
+               #[cfg(any(x86_desktop, target_os = "macos"))]
+               // SAFETY: as above.
+               if interactive
+                  && FOCUS_FIELD.load(Ordering::Acquire)
+                  && unsafe { focus_field(app, window, &ent) }
+               {
+                  FOCUS_FIELD.store(false, Ordering::Release);
                }
                // SAFETY: `ent` is the live URL field's entity.
                let mut ti_any = unsafe { field_element(tf, ent, None, placeholder) };
@@ -7016,9 +7109,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             ModalAction::Close,
          ));
          if !matches!(inst.status, FieldStatus::Working(_)) {
-            let submit = match inst.target {
+            let submit = match &inst.target {
                FieldTarget::Install => "Install Plugin",
-               FieldTarget::Prompt(_) => "Send",
+               FieldTarget::Prompt(prompt) => prompt.submit,
             };
             footer.extend(footer_button(
                "sunbird-url-install",

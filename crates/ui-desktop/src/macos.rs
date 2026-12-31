@@ -1,7 +1,9 @@
 //! macOS desktop backend. Clipboard, links, notifications and the file picker
 //! go through the system's own command-line tools, and the tray is an
 //! `NSStatusItem` made through the Objective-C runtime on Discord's main
-//! thread, so the crate links nothing beyond libSystem.
+//! thread, and plugin secrets use the system keychain.
+
+#[path = "../../keychain.rs"] mod keychain;
 
 use std::{
    ffi::{
@@ -23,6 +25,7 @@ use std::{
    sync::{
       Once,
       atomic::{
+         AtomicBool,
          AtomicUsize,
          Ordering,
       },
@@ -198,11 +201,20 @@ impl DesktopHost for Host {
       }
    }
 
+   fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
+      keychain::get(owner, name).map_err(platform)
+   }
+
+   fn set_secret(owner: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+      keychain::set(owner, name, value).map_err(platform)
+   }
+
    fn open(target: &str) -> Result<(), Error> {
       spawn_reaped(Command::new("/usr/bin/open").arg("--").arg(target))
    }
 
    fn set_app_icon(icon: Option<&Path>) -> Result<(), Error> {
+      redraw_on_quit();
       let path = icon.map(|path| path.to_string_lossy().into_owned());
       on_main(move || {
          // SAFETY: on the main thread, inside the run loop's autorelease
@@ -512,6 +524,39 @@ unsafe fn ns_string(text: &str) -> Id {
          sel(c"stringWithUTF8String:"),
          cstr.as_ptr(),
       )
+   }
+}
+
+/// Leaves a waiter that has the launcher draw the chosen icon into the copy of
+/// Discord once this run ends. The Dock goes back to the bundle's own icon
+/// then, and a start from the Dock never goes through the launcher.
+fn redraw_on_quit() {
+   // The pause lets a restart or an update's relaunch start first, whose own
+   // launcher then draws the icon.
+   const WAITER: &str =
+      "while kill -0 $0 2>&-;do sleep 1;done;sleep 3;exec \"$1/Contents/MacOS/sunbird\" --redraw";
+   static WAITING: AtomicBool = AtomicBool::new(false);
+
+   // A launcher from before `--redraw` would start Discord again.
+   let Some(app) = Host::launcher().filter(|app| {
+      std::fs::read_to_string(app.join("Contents/MacOS/sunbird"))
+         .is_ok_and(|script| script.contains("--redraw"))
+   }) else {
+      return;
+   };
+   if WAITING.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   // Run by path: through `open`, a click on Sunbird meanwhile would only
+   // bring this run forward.
+   if let Err(err) = spawn_reaped(
+      Command::new("/bin/sh")
+         .args(["-c", WAITER])
+         .arg(std::process::id().to_string())
+         .arg(app),
+   ) {
+      WAITING.store(false, Ordering::Release);
+      log::warn!("app icon: {err}");
    }
 }
 

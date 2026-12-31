@@ -116,16 +116,22 @@ fn adding() -> bool {
 /// # Safety
 /// `call` is Discord's, of the layout engine's entry.
 unsafe fn request_layout(call: Call) -> usize {
-   let style = 1 + usize::from(FOUND.get().is_some_and(|found| found.nodes.keyed));
+   let keyed = FOUND.get().is_some_and(|found| found.nodes.keyed);
+   let style = 1 + usize::from(keyed);
    let rem = call.float(0, style + 1);
    if (4.0..=256.0).contains(&rem) {
       let _ = REM.try_with(|cell| cell.set(rem));
    }
-   // SAFETY: the style the engine is handed, `&mut Style`, and the number of
-   // children.
-   guard("styling a layout node", || unsafe {
-      style_node(call.x[style], call.int(style + 2, 2));
-   });
+   let (children, count) = (call.int(style + 1, 2), call.int(style + 2, 2));
+   // Keyed builds bring texts and other measured boxes here too, which hand it
+   // an empty slice of their own rather than the window's buffer.
+   if !keyed || (children, count) != (align_of::<u64>(), 0) {
+      // SAFETY: the style the engine is handed, `&mut Style`, and the number
+      // of children.
+      guard("styling a layout node", || unsafe {
+         style_node(call.x[style], count);
+      });
+   }
    // SAFETY: the caller's call.
    unsafe { NODE.pass(&call) }
 }
@@ -349,13 +355,25 @@ unsafe fn lay_out_row(window: usize, div: *mut u8, edge: usize, px: f32) {
       unsafe { crate::rail_row::lay_out_area(div, id) };
    }
    // SAFETY: the caller's live window and Div.
-   let Some((interactivity, BODY, _)) = (unsafe { own_name(window, div) }) else {
+   let Some((interactivity, name, stack)) = (unsafe { own_name(window, div) }) else {
       return;
    };
+   let in_row = || {
+      stack
+         .names(0)
+         .any(|name| name == crate::rail_row::ID.as_bytes())
+   };
+   if name != BODY && !in_row() {
+      return;
+   }
    // SAFETY: own_name returned this Div's live Interactivity.
    let Some(style) = (unsafe { base_style(interactivity) }) else {
       return;
    };
+   if name != BODY {
+      crate::rail_row::fit_button(name, &style);
+      return;
+   }
    let field = style.at.padding[edge];
    let Some([unit, bits]) = style.read::<[u32; 2]>(field) else {
       return;
@@ -1312,8 +1330,8 @@ mod tests {
          .unwrap_or_else(std::sync::PoisonError::into_inner);
       let original = hook!("original", note).detour as *mut std::ffi::c_void;
       let passed = Call {
-         x: [1, 2, 3, 4, 5, 6, 7, 8],
-         d: std::array::from_fn(|at| f64::from(9 + u8::try_from(at).unwrap_or(0))),
+         x: std::array::from_fn(|at| 1 + at),
+         d: std::array::from_fn(|at| f64::from(10 + u8::try_from(at).unwrap_or(0))),
       };
       FRAMES.set(vec![Frame::default()]);
       for hook in [&DIV, &NODE, &SVG].into_iter().chain(&HOOKS) {
