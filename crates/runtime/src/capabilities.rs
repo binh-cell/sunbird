@@ -32,9 +32,34 @@ impl MenuTarget {
    pub const fn on_mobile(self) -> Result<(), UiRefusal> {
       match self {
          Self::Message | Self::Channel | Self::Guild | Self::Status => Ok(()),
-         Self::User | Self::MessageToolbar | Self::Folder => Err(UiRefusal::NotOnThisPlatform),
+         Self::User | Self::MessageToolbar | Self::EditBox | Self::Folder | Self::Attach => {
+            Err(UiRefusal::NotOnThisPlatform)
+         },
       }
    }
+}
+
+/// The names of Discord's own rows a plugin's row can go beside on desktop.
+pub const DESKTOP_MENU_ROWS: [&str; 11] = [
+   "mark-read",
+   "mute",
+   "privacy",
+   "roles",
+   "close-dm",
+   "leave-group",
+   "reply",
+   "forward",
+   "copy-text",
+   "copy-link",
+   "delete",
+];
+
+/// Whether desktop can place a row beside Discord's one named `row`.
+pub fn on_desktop_beside(row: &str) -> Result<(), UiRefusal> {
+   DESKTOP_MENU_ROWS
+      .contains(&row)
+      .then_some(())
+      .ok_or(UiRefusal::NotFoundInThisBuild)
 }
 
 impl MenuSide {
@@ -73,8 +98,10 @@ impl PageControl {
 pub enum MobileTweak {
    StreamCodecs(Preferences),
    NoHaptics,
+   YoutubeEmbedAds,
    OpenUnloadedUsers,
    NoDeleteConfirm,
+   RepliesWithoutPing,
    FavoriteMedia,
 }
 
@@ -85,8 +112,10 @@ impl TryFrom<Tweak> for MobileTweak {
       match tweak {
          Tweak::StreamCodecs(options) => Ok(Self::StreamCodecs(options)),
          Tweak::NoHaptics => Ok(Self::NoHaptics),
+         Tweak::YoutubeEmbedAds => Ok(Self::YoutubeEmbedAds),
          Tweak::OpenUnloadedUsers => Ok(Self::OpenUnloadedUsers),
          Tweak::NoDeleteConfirm => Ok(Self::NoDeleteConfirm),
+         Tweak::RepliesWithoutPing => Ok(Self::RepliesWithoutPing),
          Tweak::FavoriteMedia => Ok(Self::FavoriteMedia),
          Tweak::HideFriendRequestCount
          | Tweak::HideMessageRequestCount
@@ -123,7 +152,6 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::Folders(_)
          | Tweak::VoiceMessageSpectrum
          | Tweak::VoiceMessageWave
-         | Tweak::YoutubeEmbedAds
          | Tweak::YoutubeEmbedUnblock => Err(UiRefusal::NotOnThisPlatform),
       }
    }
@@ -240,7 +268,7 @@ mod tests {
    }
 
    #[test]
-   fn youtube_embed_tweaks_require_windows_or_linux_x64() {
+   fn only_the_ad_filter_is_available_on_mobile() {
       for name in ["youtube-embed-ads", "youtube-embed-unblock"] {
          let tweak = name.parse::<Tweak>().unwrap();
          for os in ["windows", "linux"] {
@@ -251,7 +279,7 @@ mod tests {
             assert!(tweak.check_desktop((os, "x86_64")).is_err());
             assert!(tweak.check_desktop((os, "aarch64")).is_err());
          }
-         assert!(MobileTweak::try_from(tweak).is_err());
+         assert_eq!(MobileTweak::try_from(tweak).is_ok(), name == "youtube-embed-ads");
       }
    }
 
